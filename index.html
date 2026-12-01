@@ -106,6 +106,8 @@ label.l{display:block;font-size:12px;color:var(--muted);margin:0 0 4px}
 .seccion{border-top:1px solid var(--line);padding-top:12px;margin-top:12px}
 details.compra{border-bottom:1px solid var(--line)}
 .li.pagado{background:rgba(63,191,138,.10);border-radius:8px}
+.li.sel{background:rgba(79,142,247,.12);border-radius:8px}
+.selg{width:18px;height:18px;flex:none;accent-color:var(--pri,#4f8ef7);cursor:pointer;margin:0}
 .li.parcial{background:rgba(63,191,138,.05);border-radius:8px}
 details.compra summary{margin:0;display:flex;gap:10px;align-items:center;padding:10px 2px;cursor:pointer;list-style:none;color:var(--text);font-size:14px}
 details.compra summary::-webkit-details-marker{display:none}
@@ -433,7 +435,7 @@ const SUPABASE_KEY = 'sb_publishable_8eumXTJ_XmewcYeL3CcUJw_9ydm7NzJ';
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
 const S = { user: null, personas: [], tarjetas: [], tiendas: [], recurrentes: [], gastos: [], cobros: [], pagos: [], estados: [], aportes: [], depositos: [], saldos: [], traspasos: [], cargado: 0 };
-const UI = { tab: 'inicio', mesCobro: null, mov: { modo: 'compra', desde: null, hasta: null, tarjeta: '', persona: '', cat: '', q: '', tipo: 'gastos' } };
+const UI = { tab: 'inicio', sel: new Set(), mesCobro: null, mov: { modo: 'compra', desde: null, hasta: null, tarjeta: '', persona: '', cat: '', q: '', tipo: 'gastos' } };
 let F = null; // formulario de registro
 
 const $ = s => document.querySelector(s);
@@ -500,7 +502,7 @@ const USUARIOS = [
   { nombre: 'Gustavo', email: 'gustavodolorier77@gmail.com' },
   { nombre: 'Andrea', email: 'arrietasalinasandrea@gmail.com' },
 ];
-const VERSION = '06-11 · huella';
+const VERSION = '01-12 · suma y fijos';
 // Para instalar como app en el celular (solo funciona en https, o sea en GitHub Pages)
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 const BLOQUEO_MIN = 5; // minutos fuera de la app antes de pedir el PIN otra vez
@@ -675,22 +677,43 @@ document.addEventListener('visibilitychange', () => {
 
 // Cargos fijos: se crean el día del mes en que el banco los cobra (dia_cargo), en el ciclo que les toca según esa fecha.
 // Si aún no llega ese día este mes, no se crea nada. Una sola vez por ciclo (la base de datos impide duplicados).
+// 'desde': primer día en que se empieza a cobrar. Si la app no se abrió el día del cargo (o el proyecto estuvo pausado),
+// al abrirla se crean también los cargos de meses anteriores que faltaron, desde 'desde' hasta hoy.
+const fechasFijo = (r, hasta) => {
+  if (!r.dia_cargo) return [hasta];
+  const ini = (r.desde || hasta.slice(0, 7) + '-01').slice(0, 10), out = [];
+  for (let m = ini.slice(0, 7), n = 0; m <= hasta.slice(0, 7) && n < 24; m = mesMas(m, 1), n++) {
+    const f = ymd(+m.slice(0, 4), +m.slice(5, 7), r.dia_cargo);
+    if (f >= ini && f <= hasta) out.push(f);
+  }
+  return out;
+};
+function proximoFijo(r) {
+  if (!r.dia_cargo) return null;
+  const h = hoyStr(), ini = (r.desde || h.slice(0, 7) + '-01').slice(0, 10);
+  for (let m = (ini > h ? ini : h).slice(0, 7), n = 0; n < 24; m = mesMas(m, 1), n++) {
+    const f = ymd(+m.slice(0, 4), +m.slice(5, 7), r.dia_cargo);
+    if (f >= ini && f >= h) return f;
+  }
+  return null;
+}
 async function generarFijos() {
   const h = hoyStr(), filas = [];
   for (const r of activos(S.recurrentes)) {
     const t = tar(r.tarjeta_id); if (!t.id || t.activo === false) continue;
-    const fecha = r.dia_cargo ? ymd(+h.slice(0, 4), +h.slice(5, 7), r.dia_cargo) : h;
-    if (fecha > h) continue;
-    const c = calcCiclo(fecha, t);
-    if (S.gastos.some(g => g.recurrente_id === r.id && g.fecha_corte === c.fecha_corte)) continue;
-    filas.push({ fecha, tarjeta_id: r.tarjeta_id, persona_id: r.persona_id, descripcion: r.descripcion, monto: r.monto, categoria: r.categoria, recurrente_id: r.id, ...c });
+    for (const fecha of fechasFijo(r, h)) {
+      const c = calcCiclo(fecha, t);
+      if (S.gastos.some(g => g.recurrente_id === r.id && g.fecha_corte === c.fecha_corte)) continue;
+      if (filas.some(f => f.recurrente_id === r.id && f.fecha_corte === c.fecha_corte)) continue;
+      filas.push({ fecha, tarjeta_id: r.tarjeta_id, persona_id: r.persona_id, descripcion: r.descripcion, monto: r.monto, categoria: r.categoria, recurrente_id: r.id, ...c });
+    }
   }
   if (!filas.length) return;
   try {
     const { error } = await sb.from('gastos').upsert(filas, { onConflict: 'recurrente_id,fecha_corte', ignoreDuplicates: true });
     if (error) throw error;
     await recargar(true);
-    toast(`Se agregaron ${filas.length} cargo(s) fijo(s) del ciclo`);
+    toast(`Se agregaron ${filas.length} cargo(s) fijo(s): ${filas.map(f => `${f.descripcion} ${dm(f.fecha)}`).join(', ')}`);
   } catch (e) { toast('No se pudieron generar los cargos fijos: ' + e.message, true); }
 }
 
@@ -942,8 +965,8 @@ function mDeposito(tid, sugerido) {
   const ps = personasOrd();
   modal(`Depósito en ${cuentaNombre(t)}`, `
     <div class="field"><label class="l">Monto</label><div class="money" style="display:block"><span>S/</span><input class="f num" id="dpMonto" inputmode="decimal" value="${sugerido ? Number(sugerido).toFixed(2) : ''}"></div></div>
-    <div class="field"><label class="l">¿Quién depositó?</label><div class="chips" id="dpPer">${ps.map(p => `<button type="button" class="chip ${tit && p.id === tit.id ? 'on' : ''}" style="--c:${p.color}" data-v="${p.id}" onclick="document.querySelectorAll('#dpPer .chip').forEach(x=>x.classList.toggle('on',x===this));infoDeposito(${tid})">${esSobre(p) ? 'Sobre ' : ''}${esc(p.nombre)}</button>`).join('')}<button type="button" class="chip" style="--c:#94a3b8;border-style:dashed" data-v="0" onclick="document.querySelectorAll('#dpPer .chip').forEach(x=>x.classList.toggle('on',x===this));infoDeposito(${tid})">A favor (dinero extra)</button></div>
-      <div class="tiny muted" style="margin-top:6px">Si no eres tú, también se registra como pago de esa persona (baja lo que te debe). <b>A favor</b>: dinero extra que dejas en la cuenta y no es pago de nadie (redondeos, colchón); queda aparte.</div></div>
+    <div class="field"><label class="l">¿Quién depositó?</label><div class="chips" id="dpPer">${ps.map(p => `<button type="button" class="chip ${tit && p.id === tit.id ? 'on' : ''}" style="--c:${p.color}" data-v="${p.id}" onclick="document.querySelectorAll('#dpPer .chip').forEach(x=>x.classList.toggle('on',x===this));infoDeposito(${tid})">${esSobre(p) ? 'Sobre ' : ''}${esc(p.nombre)}</button>`).join('')}<button type="button" class="chip" style="--c:#94a3b8;border-style:dashed" data-v="0" onclick="document.querySelectorAll('#dpPer .chip').forEach(x=>x.classList.toggle('on',x===this));infoDeposito(${tid})">A favor (intereses, abono del banco o dinero extra)</button></div>
+      <div class="tiny muted" style="margin-top:6px">Si no eres tú, también se registra como pago de esa persona (baja lo que te debe). <b>A favor</b>: dinero que entra a la cuenta y no es pago de nadie (intereses o abonos del banco, redondeos, colchón); queda aparte.</div></div>
     <div class="field" id="dpMesBox"><label class="l">¿Qué mes está pagando?</label><select class="f" id="dpMes" onchange="infoDeposito(${tid})">${opcionesMes(mesPorDefecto())}</select>
       <label class="small row" style="gap:6px;margin-top:8px"><input type="checkbox" id="dpExc" checked onchange="infoDeposito(${tid})"> Si deposita de más, mandar el excedente a <b>A favor</b></label>
       <div class="tiny" id="dpInfo" style="margin-top:6px"></div></div>
@@ -1970,15 +1993,40 @@ function whatsapp(pid) {
 // ============================================================
 // MOVIMIENTOS
 // ============================================================
-function filaGasto(g, compacto, pagadoC) {
+function filaGasto(g, compacto, pagadoC, conSel) {
   const p = per(g.persona_id), t = tar(g.tarjeta_id), totC = toC(g.monto);
   const est = pagadoC == null || totC <= 0 ? '' : pagadoC >= totC ? 'pagado' : pagadoC > 0 ? 'parcial' : '';
   const marca = est === 'pagado' ? ' <span class="badge ok">Pagado</span>' : est === 'parcial' ? ` <span class="badge warn">Falta ${fmt(fromC(totC - pagadoC))}</span>` : '';
-  return `<div class="li ${est}" style="cursor:pointer" onclick="mGasto(${g.id})"><span class="dot" style="width:9px;height:9px;border-radius:50%;background:${p.color};flex:none"></span>
+  const chk = conSel ? `<input type="checkbox" class="selg" data-id="${g.id}" ${UI.sel.has(g.id) ? 'checked' : ''} onclick="event.stopPropagation();marcarSel(${g.id},this.checked)" title="Sumar a la selección">` : '';
+  return `<div class="li ${est}${conSel && UI.sel.has(g.id) ? ' sel' : ''}" style="cursor:pointer" onclick="mGasto(${g.id})">${chk}<span class="dot" style="width:9px;height:9px;border-radius:50%;background:${p.color};flex:none"></span>
     <div class="main"><div class="t">${esc(g.descripcion)}${g.recurrente_id ? ' <span class="tag">fijo</span>' : ''}${marca}</div>
     <div class="tiny muted t">${compacto ? dmy(g.fecha) + ' · ' : ''}${esc(p.nombre)} · ${esc(t.nombre)} · ${esc(g.categoria)}${g.tienda ? ' · ' + esc(g.tienda) : ''}${g.nota ? ' · ' + esc(g.nota) : ''}</div></div>
     <b class="num ${g.monto < 0 ? 'ok' : ''}">${fmt(g.monto)}</b>
     ${compacto ? '' : `<button class="icon-btn" title="Editar" onclick="event.stopPropagation();mGasto(${g.id})"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></button>`}</div>`;
+}
+// Suma de los gastos que marques en Movimientos
+function marcarSel(id, on) {
+  on ? UI.sel.add(id) : UI.sel.delete(id);
+  const fila = document.querySelector(`.selg[data-id="${id}"]`); if (fila) fila.closest('.li').classList.toggle('sel', on);
+  pintarSel();
+}
+function selTodo(on) {
+  (UI.selVisibles || []).forEach(id => on ? UI.sel.add(id) : UI.sel.delete(id));
+  document.querySelectorAll('.selg').forEach(c => { c.checked = UI.sel.has(+c.dataset.id); c.closest('.li').classList.toggle('sel', c.checked); });
+  pintarSel();
+}
+function pintarSel() {
+  const bar = $('#selBar'); if (!bar) return;
+  const gs = S.gastos.filter(g => UI.sel.has(g.id));
+  bar.classList.toggle('hidden', !gs.length);
+  if (!gs.length) { bar.innerHTML = ''; return; }
+  const por = {}; gs.forEach(g => por[g.persona_id] = (por[g.persona_id] || 0) + toC(g.monto));
+  const ocultos = gs.filter(g => !(UI.selVisibles || []).includes(g.id)).length;
+  bar.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:baseline;width:100%;gap:8px">
+      <span class="tiny muted">${gs.length} seleccionado(s)${ocultos ? ` · ${ocultos} fuera del filtro` : ''}</span><b class="amount num">${fmt(fromC(sumC(gs)))}</b></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;width:100%;gap:8px;flex-wrap:wrap">
+      <span class="tiny">${Object.entries(por).map(([pid, c]) => `<span style="white-space:nowrap">${esc(per(pid).nombre)} <b class="num">${fmt(fromC(c))}</b></span>`).join(' · ')}</span>
+      <span class="row" style="gap:6px"><button class="btn sm" onclick="selTodo(true)">Marcar todos</button><button class="btn sm ghost" onclick="UI.sel.clear();selTodo(false)">Limpiar</button></span></div>`;
 }
 function filaCobro(c) {
   const dep = S.depositos.find(d => d.cobro_id === c.id);
@@ -2002,8 +2050,9 @@ function vMovimientos() {
     const gs = S.gastos.filter(g => enRango(g[campo]) && (!M.tarjeta || g.tarjeta_id === +M.tarjeta) && (!M.persona || g.persona_id === +M.persona) && (!M.cat || g.categoria === M.cat) && (!q || (g.descripcion + ' ' + (g.tienda || '') + ' ' + (g.nota || '')).toLowerCase().includes(q)))
       .sort((a, b) => b.fecha.localeCompare(a.fecha) || b.id - a.id);
     const porDia = {}; gs.forEach(g => (porDia[g.fecha] ||= []).push(g));
-    cuerpo = `<div class="row between" style="margin-bottom:4px"><span class="muted small">${gs.length} gasto(s)</span><b class="num">${fmt(fromC(sumC(gs)))}</b></div>
-      ${Object.entries(porDia).map(([d, arr]) => `<div class="day">${new Date(d + 'T12:00').toLocaleDateString('es-PE', { weekday: 'long', day: 'numeric', month: 'long' })}</div><div class="list">${arr.map(g => filaGasto(g)).join('')}</div>`).join('') || '<div class="empty">No hay gastos con estos filtros.</div>'}`;
+    UI.selVisibles = gs.map(g => g.id);
+    cuerpo = `<div class="row between" style="margin-bottom:4px"><span class="muted small">${gs.length} gasto(s) · marca la casilla de cada producto para sumarlos</span><b class="num">${fmt(fromC(sumC(gs)))}</b></div>
+      ${Object.entries(porDia).map(([d, arr]) => `<div class="day">${new Date(d + 'T12:00').toLocaleDateString('es-PE', { weekday: 'long', day: 'numeric', month: 'long' })}</div><div class="list">${arr.map(g => filaGasto(g, false, null, true)).join('')}</div>`).join('') || '<div class="empty">No hay gastos con estos filtros.</div>'}`;
   } else if (M.tipo === 'cobros') {
     const cs = S.cobros.filter(c => enRango(c.fecha) && (!M.persona || c.persona_id === +M.persona)).sort((a, b) => b.fecha.localeCompare(a.fecha));
     cuerpo = `<div class="row between"><span class="muted small">${cs.length} pago(s) recibido(s)</span><b class="num">${fmt(fromC(sumC(cs)))}</b></div><div class="list">${cs.map(filaCobro).join('') || '<div class="empty">Sin pagos recibidos.</div>'}</div>`;
@@ -2034,7 +2083,8 @@ function vMovimientos() {
     </div>
     ${M.tipo === 'gastos' ? `<input class="f" id="fQ" placeholder="Buscar producto, tienda o nota…" value="${esc(M.q)}" style="margin-bottom:12px">` : ''}
     <div class="card">${cuerpo}</div>
-    ${M.tipo === 'gastos' ? '<button class="btn sm" onclick="exportarCSV()">Descargar gastos filtrados (CSV)</button>' : ''}`;
+    ${M.tipo === 'gastos' ? '<div id="selBar" class="savebar hidden" style="gap:6px;padding:10px 12px"></div><button class="btn sm" onclick="exportarCSV()">Descargar gastos filtrados (CSV)</button>' : ''}`;
+  if (M.tipo === 'gastos') pintarSel();
   const bind = (id, k) => { const el = $('#' + id); el && el.addEventListener('change', e => { UI.mov[k] = e.target.value; render(); }); };
   bind('fDesde', 'desde'); bind('fHasta', 'hasta'); bind('fModo', 'modo'); bind('fTar', 'tarjeta'); bind('fPer', 'persona'); bind('fCat', 'cat');
   const fq = $('#fQ'); if (fq) fq.addEventListener('input', e => { UI.mov.q = e.target.value; clearTimeout(fq._t); fq._t = setTimeout(() => { render(); const n = $('#fQ'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 250); });
@@ -2137,11 +2187,13 @@ function vAjustes() {
       <p class="tiny muted">Para que un sobre reciba solo los gastos de una categoría, ponle el mismo nombre que la categoría (por ejemplo “Limpieza”).</p></div>
 
     <div class="card"><h3>Cargos fijos</h3>
-      <p class="tiny muted" style="margin-top:-4px">Se agregan solos el <b>día del cargo</b> (el día del mes en que el banco lo cobra), en el estado de cuenta que les toca. No los registres a mano, o quedarán duplicados. Si un mes el monto cambia, edita ese gasto en Movimientos.</p>
-      <div class="scroll-x"><table class="t centro"><tr><th>Descripción</th><th>Monto</th><th>Día del cargo</th><th>Tarjeta</th><th>Persona</th><th>Categoría</th><th>Activo</th><th></th></tr>
+      <p class="tiny muted" style="margin-top:-4px">Se agregan solos el <b>día del cargo</b> (el día del mes en que el banco lo cobra), en el estado de cuenta que les toca, a partir del mes que pongas en <b>Desde</b>. Si un mes no abriste la app ese día, se agregan al abrirla. No los registres a mano, o quedarán duplicados. Si un mes el monto cambia, edita ese gasto en Movimientos.</p>
+      <div class="scroll-x"><table class="t centro"><tr><th>Descripción</th><th>Monto</th><th>Día del cargo</th><th>Desde</th><th>Tarjeta</th><th>Persona</th><th>Categoría</th><th>Activo</th><th></th></tr>
       ${S.recurrentes.map(r => `<tr data-id="${r.id}"><td><input class="f" name="descripcion" value="${esc(r.descripcion)}" style="min-width:110px"></td>
         <td><div class="money"><span>S/</span><input class="f num" name="monto" inputmode="decimal" value="${r.monto.toFixed(2)}" style="width:110px"></div></td>
         <td><input class="f num" name="dia_cargo" type="number" min="1" max="31" inputmode="numeric" value="${r.dia_cargo || ''}" style="width:64px"></td>
+        <td><input class="f" name="desde" type="month" value="${(r.desde || '').slice(0, 7)}" style="width:150px">
+          <div class="tiny muted" style="margin-top:3px">${r.activo === false ? 'Inactivo' : proximoFijo(r) ? 'Próximo: ' + dmy(proximoFijo(r)) : ''}</div></td>
         <td><select class="f" name="tarjeta_id">${tOps(r.tarjeta_id)}</select></td><td><select class="f" name="persona_id">${pOps(r.persona_id)}</select></td>
         <td><select class="f" name="categoria">${CATEGORIAS.map(c => `<option ${c === r.categoria ? 'selected' : ''}>${c}</option>`).join('')}</select></td>
         <td><input type="checkbox" name="activo" ${r.activo !== false ? 'checked' : ''}></td>
@@ -2167,6 +2219,7 @@ function leerFila(btn) {
   cont.querySelectorAll('[name]').forEach(el => {
     const k = el.name;
     if (el.type === 'checkbox') out[k] = el.checked;
+    else if (el.type === 'month') out[k] = el.value ? el.value + '-01' : null;
     else if (['dia_corte', 'dia_pago', 'dia_cargo', 'tarjeta_id', 'persona_id', 'orden'].includes(k)) out[k] = el.value ? Number(el.value) : null;
     else if (['monto', 'linea_credito'].includes(k)) out[k] = el.value.trim() ? parseMonto(el.value) : null;
     else out[k] = el.value.trim() || (k === 'telefono' ? null : el.value.trim());
@@ -2186,6 +2239,7 @@ async function guardarFila(tabla, id, btn) {
     const otros = S.personas.filter(p => p.es_titular && p.id !== id);
     for (const o of otros) { await sb.from('personas').update({ es_titular: false }).eq('id', o.id); o.es_titular = false; }
   }
+  if (tabla === 'recurrentes' && data.activo) await generarFijos(); // si 'Desde' es un mes pasado, crea lo que falta
   render();
 }
 async function guardarTarjeta(id, btn) {
@@ -2224,7 +2278,7 @@ async function nuevo(tabla, row) {
 async function nuevoFijo() {
   const t = activos(S.tarjetas)[0], p = titular();
   if (!t || !p) return toast('Primero crea una tarjeta y una persona', true);
-  const data = numerico(await db(sb.from('recurrentes').insert({ descripcion: 'Nuevo cargo', monto: 0, tarjeta_id: t.id, persona_id: p.id, categoria: 'Servicios', activo: false }).select().single(), 'Cargo fijo creado (inactivo hasta que lo completes)'));
+  const data = numerico(await db(sb.from('recurrentes').insert({ descripcion: 'Nuevo cargo', monto: 0, tarjeta_id: t.id, persona_id: p.id, categoria: 'Servicios', activo: false, desde: hoyStr().slice(0, 7) + '-01' }).select().single(), 'Cargo fijo creado (inactivo hasta que lo completes)'));
   S.recurrentes.push(data); render();
 }
 function respaldo() {
